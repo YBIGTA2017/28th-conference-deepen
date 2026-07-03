@@ -45,6 +45,9 @@ export type PaperNode = {
   abstract?: string;
   summary: string;
   shortSummary: string;
+  summaryKo?: string;
+  shortSummaryKo?: string;
+  translationUpdatedAt?: string;
   keywords: string[];
   embeddingText: string;
   localFileId?: string;
@@ -91,11 +94,51 @@ export type EdgeSuggestion = {
   createdAt: string;
 };
 
+export type GraphChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type ChatProposedAction =
+  | {
+      id: string;
+      type: "update_edge";
+      reason: string;
+      edgeId: string;
+      patch: Pick<PaperEdge, "relationType" | "label" | "shortDescription" | "longDescription">;
+    }
+  | {
+      id: string;
+      type: "create_edge";
+      reason: string;
+      input: {
+        source: string;
+        target: string;
+        directed: boolean;
+        directionMeaning?: DirectionMeaning;
+        relationType: RelationType;
+        label: string;
+        shortDescription: string;
+        longDescription: string;
+      };
+    };
+
+export type GraphChatResult = {
+  answer: string;
+  proposedActions: ChatProposedAction[];
+};
+
 export type AnalysisSettings = {
   semanticEdgeLimitPerPaper: number;
   candidateLimitPerNewPaper: number;
   minConfidenceForAutoEdge: number;
   minConfidenceForSuggestion: number;
+  candidateTitleWeight: number;
+  candidateKeywordWeight: number;
+  candidateSummaryWeight: number;
+  candidateMinScore: number;
+  includeZeroScoreCandidates: boolean;
+  customEdgePrompt: string;
 };
 
 export type GraphUiSettings = {
@@ -138,7 +181,13 @@ export const DEFAULT_ANALYSIS_SETTINGS: AnalysisSettings = {
   semanticEdgeLimitPerPaper: 5,
   candidateLimitPerNewPaper: 8,
   minConfidenceForAutoEdge: 0.68,
-  minConfidenceForSuggestion: 0.45
+  minConfidenceForSuggestion: 0.45,
+  candidateTitleWeight: 0.2,
+  candidateKeywordWeight: 0.5,
+  candidateSummaryWeight: 0.3,
+  candidateMinScore: 0,
+  includeZeroScoreCandidates: true,
+  customEdgePrompt: ""
 };
 
 export const RELATION_LABELS: Record<RelationType, string> = {
