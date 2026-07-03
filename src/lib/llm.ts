@@ -41,20 +41,85 @@ function extractJson<T>(text: string): T {
   }
 }
 
-async function callJsonLLM<T>(prompt: string, payload: unknown): Promise<T> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  const model = process.env.LLM_MODEL || "gpt-4.1-mini";
-  if (!apiKey) throw new Error("OPENAI_API_KEY_MISSING");
+type LlmProvider = "openai" | "upstage" | "gemini";
 
-  const request = async (retry: boolean) => {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+type LlmConfig = {
+  provider: LlmProvider;
+  apiKey: string;
+  model: string;
+  chatCompletionsUrl: string;
+};
+
+function trimTrailingSlash(value: string): string {
+  return value.replace(/\/+$/, "");
+}
+
+function chatCompletionsUrl(baseUrl: string): string {
+  const trimmed = trimTrailingSlash(baseUrl);
+  return trimmed.endsWith("/chat/completions") ? trimmed : `${trimmed}/chat/completions`;
+}
+
+function llmConfig(): LlmConfig {
+  const provider = (process.env.LLM_PROVIDER ?? "openai").toLowerCase();
+
+  if (provider === "upstage") {
+    const apiKey = process.env.UPSTAGE_API_KEY;
+    if (!apiKey) throw new Error("LLM_API_KEY_MISSING");
+    return {
+      provider: "upstage",
+      apiKey,
+      model: process.env.LLM_MODEL || "solar-pro3",
+      chatCompletionsUrl: chatCompletionsUrl(
+        process.env.UPSTAGE_BASE_URL ?? "https://api.upstage.ai/v1"
+      )
+    };
+  }
+
+  if (provider === "gemini") {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) throw new Error("LLM_API_KEY_MISSING");
+    return {
+      provider: "gemini",
+      apiKey,
+      model: process.env.LLM_MODEL || "gemini-2.5-flash",
+      chatCompletionsUrl: chatCompletionsUrl(
+        process.env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta/openai"
+      )
+    };
+  }
+
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) throw new Error("LLM_API_KEY_MISSING");
+  return {
+    provider: "openai",
+    apiKey,
+    model: process.env.LLM_MODEL || "gpt-4.1-mini",
+    chatCompletionsUrl: chatCompletionsUrl(
+      process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1"
+    )
+  };
+}
+
+function shouldRetryWithoutResponseFormat(status: number, body: string): boolean {
+  return (
+    status >= 400 &&
+    status < 500 &&
+    /response_format|json_object|unsupported|invalid/i.test(body)
+  );
+}
+
+async function callJsonLLM<T>(prompt: string, payload: unknown): Promise<T> {
+  const config = llmConfig();
+
+  const request = async (retry: boolean, includeResponseFormat: boolean): Promise<T> => {
+    const response = await fetch(config.chatCompletionsUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
+        Authorization: `Bearer ${config.apiKey}`
       },
       body: JSON.stringify({
-        model,
+        model: config.model,
         temperature: 0.1,
         messages: [
           {
@@ -63,12 +128,15 @@ async function callJsonLLM<T>(prompt: string, payload: unknown): Promise<T> {
           },
           { role: "user", content: JSON.stringify(payload) }
         ],
-        response_format: { type: "json_object" }
+        ...(includeResponseFormat ? { response_format: { type: "json_object" } } : {})
       })
     });
 
     if (!response.ok) {
       const body = await response.text();
+      if (includeResponseFormat && shouldRetryWithoutResponseFormat(response.status, body)) {
+        return request(retry, false);
+      }
       throw new Error(`LLM_REQUEST_FAILED: ${body.slice(0, 500)}`);
     }
 
@@ -81,10 +149,10 @@ async function callJsonLLM<T>(prompt: string, payload: unknown): Promise<T> {
   };
 
   try {
-    return await request(false);
+    return await request(false, process.env.LLM_RESPONSE_FORMAT_JSON !== "false");
   } catch (error) {
     if ((error as Error).message.includes("LLM_JSON_PARSE_FAILED")) {
-      return request(true);
+      return request(true, process.env.LLM_RESPONSE_FORMAT_JSON !== "false");
     }
     throw error;
   }
@@ -185,7 +253,7 @@ Rules:
     });
     return normalizeMetadata(result, params.originalFilename);
   } catch (error) {
-    if ((error as Error).message === "OPENAI_API_KEY_MISSING") {
+    if ((error as Error).message === "LLM_API_KEY_MISSING") {
       return fallbackMetadata(params.rawText, params.originalFilename);
     }
     throw error;
@@ -197,6 +265,7 @@ export async function extractRelationsWithLLM(params: {
   candidates: PaperNode[];
   existingEdges: PaperEdge[];
   edgeLimit: number;
+  customEdgePrompt?: string;
 }): Promise<RelationExtractionResult> {
   if (params.candidates.length === 0) return { edges: [], suggestions: [] };
 
@@ -233,11 +302,34 @@ Important rules:
 
 Output language:
 - label and descriptions should be Korean.
-- relationType must remain English enum.`;
+- relationType must remain English enum.
+
+Required JSON schema:
+{
+  "edges": [
+    {
+      "source": "paper id",
+      "target": "paper id",
+      "directed": boolean,
+      "directionMeaning": "knowledge_flow" | "citation_direction" | "undirected_conceptual_similarity" | "unknown",
+      "relationType": "extends" | "prerequisite" | "supports" | "contradicts" | "applies" | "uses_method" | "compares_with" | "conceptually_related" | "background" | "unknown",
+      "label": "Korean label",
+      "shortDescription": "Korean one sentence",
+      "longDescription": "Korean explanation based on both paper summaries",
+      "relationSource": "semantic_inference" | "citation_based",
+      "confidence": number,
+      "evidence": [{ "paperId": "paper id", "type": "abstract_similarity" | "method_similarity" | "keyword_overlap" | "llm_reasoning", "text": "short evidence" }]
+    }
+  ],
+  "edgeSuggestions": []
+}`;
+  const finalPrompt = params.customEdgePrompt?.trim()
+    ? `${prompt}\n\nProject-specific edge policy:\n${params.customEdgePrompt.trim()}`
+    : prompt;
 
   try {
     const result = await callJsonLLM<{ edges: RawRelationEdge[]; edgeSuggestions: RawSuggestion[] }>(
-      prompt,
+      finalPrompt,
       {
         newPaper: params.newPaper,
         candidatePapers: params.candidates.map((paper) => ({
@@ -262,7 +354,7 @@ Output language:
       edgeLimit: params.edgeLimit
     });
   } catch (error) {
-    if ((error as Error).message === "OPENAI_API_KEY_MISSING") {
+    if ((error as Error).message === "LLM_API_KEY_MISSING") {
       return {
         edges: params.candidates.slice(0, params.edgeLimit).map((paper) => ({
           source:
@@ -279,7 +371,7 @@ Output language:
           label: RELATION_LABELS.conceptually_related,
           shortDescription: "The papers are conceptually related by lexical similarity.",
           longDescription:
-            "This relationship was generated by the local fallback because OPENAI_API_KEY is not configured. In production, the LLM evaluates conceptual and methodological relationships between the new paper and selected candidates.",
+            "This relationship was generated by the local fallback because no LLM API key is configured. In production, the configured LLM evaluates conceptual and methodological relationships between the new paper and selected candidates.",
           relationSource: "semantic_inference",
           confidence: 0.7,
           evidence: [

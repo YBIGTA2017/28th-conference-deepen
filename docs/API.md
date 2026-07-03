@@ -29,7 +29,10 @@ Used by:
 - reload button
 - post-write refresh flows
 
-### Update graph UI settings
+If Google Drive mode is enabled but the browser has not connected a Drive
+account yet, this route returns an empty graph shape instead of a server error.
+
+### Update graph settings
 
 ```http
 PATCH /api/projects/:projectId/graph
@@ -56,6 +59,17 @@ Body:
     "nodePositions": {
       "paper_001": { "x": 120, "y": 240 }
     }
+  },
+  "analysisSettings": {
+    "candidateLimitPerNewPaper": 8,
+    "candidateTitleWeight": 2,
+    "candidateKeywordWeight": 3,
+    "candidateSummaryWeight": 1,
+    "candidateMinScore": 0.05,
+    "includeZeroScoreCandidates": true,
+    "minConfidenceForAutoEdge": 0.72,
+    "minConfidenceForSuggestion": 0.45,
+    "customEdgePrompt": ""
   }
 }
 ```
@@ -65,8 +79,13 @@ Behavior:
 - validates relation color values as hex colors
 - validates edge line styles as `solid`, `dashed`, or `dotted`
 - validates node shape, booleans, and finite node coordinates
+- validates analysis weights, thresholds, candidate limits, and prompt text
 - stores UI settings in `graph.json`
+- stores edge generation settings in `graph.json`
 - returns the updated graph
+
+Analysis settings are read only when a new paper is analyzed. Updating them does
+not retroactively rewrite existing nodes, edges, or suggestions.
 
 ## Papers
 
@@ -107,6 +126,61 @@ Response:
 }
 ```
 
+### Google Drive chunked upload
+
+Production uploads use a chunked Google Drive path when the user is connected:
+
+```http
+POST /api/projects/:projectId/papers/drive-upload-session
+Content-Type: application/json
+```
+
+Request:
+
+```json
+{
+  "filename": "paper.pdf",
+  "size": 123456,
+  "mimeType": "application/pdf"
+}
+```
+
+The response contains a Google Drive resumable `uploadUrl`. The browser splits the PDF into small chunks and sends each chunk to:
+
+```http
+POST /api/projects/:projectId/papers/drive-upload-chunk
+Content-Type: application/octet-stream
+```
+
+Required headers:
+
+```text
+X-Drive-Upload-Url: Google Drive resumable upload URL
+X-Upload-Start: zero-based byte start
+X-Upload-End: inclusive byte end
+X-Upload-Total: full PDF byte size
+X-Upload-Content-Type: application/pdf
+```
+
+Each request stays below Vercel's Function body limit, and the server forwards the chunk to Google Drive. This avoids browser CORS issues on Drive resumable upload URLs while still supporting PDFs larger than Vercel's single-request upload limit.
+
+After Drive returns the uploaded file id:
+
+```http
+POST /api/projects/:projectId/papers/analyze-drive-file
+Content-Type: application/json
+```
+
+Request:
+
+```json
+{
+  "driveFileId": "google-drive-file-id"
+}
+```
+
+The server verifies that the file belongs to the current project folder, streams it to Upstage Document Parse first, falls back to the existing Buffer path if streaming fails, and then runs the normal metadata, summary, relation extraction, and graph merge pipeline.
+
 ### Read PDF
 
 ```http
@@ -122,6 +196,20 @@ application/pdf
 In local mode, `fileId` is `PaperNode.localFileId`.
 
 In Google Drive mode, it maps to the Drive file id through the storage adapter.
+
+### Delete paper node
+
+```http
+DELETE /api/projects/:projectId/papers/:paperId
+```
+
+Behavior:
+
+- removes the paper node from `graph.json`
+- removes connected edges
+- removes suggestions that reference that paper
+- removes saved node position
+- does not delete the original PDF file from local storage or Google Drive
 
 ## Edges
 
@@ -196,6 +284,19 @@ Behavior:
 - updates `updatedAt`
 - writes graph
 - returns updated edge and graph
+
+### Delete edge
+
+```http
+DELETE /api/projects/:projectId/edges/:edgeId
+```
+
+Behavior:
+
+- removes the edge from `graph.json`
+- removes suggestions targeting that edge
+- writes graph
+- does not modify source paper nodes or PDFs
 
 ## Edge Suggestions
 
